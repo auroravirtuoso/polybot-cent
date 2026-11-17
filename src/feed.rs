@@ -44,7 +44,10 @@ const PLAN_EVERY: Duration = Duration::from_millis(500);
 const SLOW_LAG_MS: i64 = 700;
 const GOOD_LAG_MS: i64 = 250;
 const SLOW_FOR_MS: i64 = 8_000;
+/// Minimum time between replacements. For one connection that keeps coming back slow
+/// the wait doubles each time, up to the maximum, and resets once it keeps up.
 const REROLL_EVERY_MS: i64 = 20_000;
+const REROLL_WAIT_MAX_MS: i64 = 160_000;
 
 pub enum SlotCmd {
     Subscribe(Vec<String>),
@@ -68,6 +71,9 @@ pub struct SlotStatus {
     pub last_error: Mutex<String>,
     /// Since when this connection has been continuously too far behind (0 = it is not).
     slow_since_ms: AtomicI64,
+    /// When it was last replaced, and how long to wait before replacing it again.
+    last_reroll_ms: AtomicI64,
+    reroll_wait_ms: AtomicI64,
 }
 
 struct Core {
@@ -200,7 +206,11 @@ impl Feed {
         let live = |s: &SlotStatus| s.connected.load(Ordering::Relaxed) && now - s.feed.last_rx_ms.load(Ordering::Relaxed) < 3_000;
         let healthy = hot.iter().any(|(_, s)| live(s) && s.feed.lag_smooth_ms.load(Ordering::Relaxed) < GOOD_LAG_MS);
         for (h, s) in &hot {
-            let slow = live(s) && s.feed.lag_smooth_ms.load(Ordering::Relaxed) > SLOW_LAG_MS;
+            let lag = s.feed.lag_smooth_ms.load(Ordering::Relaxed);
+            if live(s) && lag < GOOD_LAG_MS {
+                s.reroll_wait_ms.store(REROLL_EVERY_MS, Ordering::Relaxed);
+            }
+            let slow = live(s) && lag > SLOW_LAG_MS;
             if !slow {
                 s.slow_since_ms.store(0, Ordering::Relaxed);
                 continue;
@@ -208,11 +218,19 @@ impl Feed {
             let since = s.slow_since_ms.load(Ordering::Relaxed);
             if since == 0 {
                 s.slow_since_ms.store(now, Ordering::Relaxed);
-            } else if healthy && now - since >= SLOW_FOR_MS && now - self.0.last_reroll_ms.load(Ordering::Relaxed) >= REROLL_EVERY_MS {
+                continue;
+            }
+            let wait = s.reroll_wait_ms.load(Ordering::Relaxed).max(REROLL_EVERY_MS);
+            let due = now - since >= SLOW_FOR_MS
+                && now - s.last_reroll_ms.load(Ordering::Relaxed) >= wait
+                && now - self.0.last_reroll_ms.load(Ordering::Relaxed) >= REROLL_EVERY_MS;
+            if healthy && due {
                 self.0.last_reroll_ms.store(now, Ordering::Relaxed);
+                s.last_reroll_ms.store(now, Ordering::Relaxed);
+                s.reroll_wait_ms.store((wait * 2).min(REROLL_WAIT_MAX_MS), Ordering::Relaxed);
                 s.slow_since_ms.store(0, Ordering::Relaxed);
                 s.rerolls.fetch_add(1, Ordering::Relaxed);
-                tracing::info!("feed connection {h}: {} ms behind for {} s; replacing it", s.feed.lag_smooth_ms.load(Ordering::Relaxed), (now - since) / 1000);
+                tracing::info!("feed connection {h}: {lag} ms behind for {} s; replacing it", (now - since) / 1000);
                 self.send(*h, SlotCmd::Reconnect);
                 return;
             }
@@ -560,5 +578,22 @@ mod tests {
             feed.plan(&reg, base + t);
         }
         assert!(drain(&mut rx[1]).is_empty(), "5.5 s + 5.5 s with a good moment in between");
+
+        // A connection that comes back slow again and again is replaced less and less
+        // often: after 8 s, then 40 s later, then 80 s later.
+        let base = NOW + 400_000;
+        set(1, 50, base - 500);
+        set(2, 60, base - 500);
+        feed.plan(&reg, base - 500);
+        let mut at = Vec::new();
+        for t in (0..200_000).step_by(500) {
+            set(1, 3_000, base + t);
+            set(2, 60, base + t);
+            feed.plan(&reg, base + t);
+            if !drain(&mut rx[1]).is_empty() {
+                at.push(t / 1000);
+            }
+        }
+        assert_eq!(at, vec![8, 48, 128]);
     }
 }

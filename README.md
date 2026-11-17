@@ -35,7 +35,9 @@ No database and no other services.
 
 Every option can also be set in the environment or in `.env` (see `.env.example`).
 Stop with Ctrl-C or SIGTERM: pending data is flushed first. On restart the bot
-continues the recordings it finds and marks the time it was away as a gap.
+continues the recordings it finds. Where something happened while it was away, that
+time is marked as a gap (shaded on the timeline); a market whose book provably did not
+change in the meantime continues without one.
 
 The dashboard has no login. Anyone who can reach the port can see it; it only shows
 public market data, but bind to `127.0.0.1` or firewall the port if that matters.

@@ -182,17 +182,21 @@ export function renderHeader(m, extra, hot) {
     tiles.append(tile('BTC', live != null ? usd(live, 2) : '–', p === 'upcoming' ? 'period has not started' : 'no reference price recorded'));
   }
   const cov = coverage(m);
-  tiles.append(tile('Recording', cov.short, cov.note, 'opt2'));
+  tiles.append(tile(cov.label, cov.short, cov.note, 'opt2'));
 }
 
+/** How much of a market's life was recorded, worded for a stat tile. */
 function coverage(m) {
-  if (!m.first_ts) return { short: 'None', note: 'no data yet', full: false };
+  if (!m.first_ts) return { label: 'Recording', short: 'None', note: 'no data yet', full: false };
   const born = m.created_ms ?? m.start_ms - 24 * 3600e3;
   const late = m.first_ts - born;
-  if (late < 120_000) return { short: 'Complete', note: m.gaps ? `${m.gaps} short interruption${m.gaps > 1 ? 's' : ''}` : 'from creation, no gaps', full: true };
+  if (late < 120_000) {
+    const note = m.gaps ? `${m.gaps} short interruption${m.gaps > 1 ? 's' : ''}` : 'from creation, no gaps';
+    return { label: 'Recording', short: 'Complete', note, full: true };
+  }
   const before = m.start_ms - m.first_ts;
-  if (before > 0) return { short: `From −${duration(before).replace(/ \d+s$/, '').replace(' ', '')}`, note: 'earlier activity not recorded', full: false };
-  return { short: 'Partial', note: `began ${mmss(-before)} into the period`, full: false };
+  if (before > 0) return { label: 'Recorded from', short: `−${duration(before).replace(/ \d+s$/, '')}`, note: 'before the period; not earlier', full: false };
+  return { label: 'Recording', short: 'Partial', note: `began ${mmss(-before)} into the period`, full: false };
 }
 
 // ---- ladder ------------------------------------------------------------------------
@@ -239,6 +243,14 @@ function renderLadder() {
   const m = tl.market;
   const rel = f.t < m.start_ms ? `${duration(m.start_ms - f.t)} before the period` : f.t < m.end_ms ? `${mmss(f.t - m.start_ms)} into the period` : `${mmss(f.t - m.end_ms)} after the end`;
   when.textContent = `${f.auto ? (phase(m) === 'settled' ? 'At the close' : 'Latest') : f.pinned ? 'Pinned' : 'Pointer'} · ${clock(f.t)} · ${rel}`;
+
+  if (f.d.sum.obs[f.k] < 0.5) {
+    // Nothing was recorded here; the last known book would only mislead.
+    clear(box).append(el('div', { class: 'ladder-empty', text: 'Not recorded at this moment.' }));
+    ladderRows = [];
+    foot.textContent = '';
+    return;
+  }
 
   // One row per price; a price carries buy orders or sell orders (rarely both).
   const flowIdx = { placed: 0, cancelled: 2, filled: 4 }[settings.metric];

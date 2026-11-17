@@ -337,12 +337,20 @@ impl MarketLog {
                 if self.initial_tick != 0 {
                     self.push(ts, Ev::tick(0, self.initial_tick));
                 }
-            } else if let Some((from_ms, reason)) = gap {
-                let ts_c = ts.max(self.base_ts + self.last_dt as i64);
-                let dur = (ts_c - from_ms).max(0) as u64;
-                self.push(ts, Ev::gap(0, reason, dur));
+                self.apply_snapshot(ts, &target, SRC_SNAPSHOT);
+            } else {
+                if let Some((from_ms, reason)) = gap {
+                    // A snapshot carries the time of the book's last change. If the book
+                    // is what it was and has not changed since observation stopped,
+                    // nothing happened in between and nothing was missed.
+                    if self.book != target || ts > from_ms {
+                        let ts_c = ts.max(self.base_ts + self.last_dt as i64);
+                        let dur = (ts_c - from_ms).max(0) as u64;
+                        self.push(ts, Ev::gap(0, reason, dur));
+                    }
+                }
+                self.apply_snapshot(ts, &target, SRC_RESYNC);
             }
-            self.apply_snapshot(ts, &target, if first { SRC_SNAPSHOT } else { SRC_RESYNC });
             self.synced = true;
             self.mismatch_run = 0;
             return;
@@ -416,6 +424,16 @@ impl MarketLog {
     pub fn on_resolved(&mut self, ts: i64, winner: u8) {
         if self.resolved.is_some() {
             return;
+        }
+        if !self.synced && self.has_base {
+            // The market ended while it was not being observed (the recorder was down
+            // or disconnected). Say so, and drop the book as it was last seen: a
+            // resolved market has none.
+            if let Some((from_ms, reason)) = self.gap_from.take() {
+                let ts_c = ts.max(self.base_ts + self.last_dt as i64);
+                self.push(ts, Ev::gap(0, reason, (ts_c - from_ms).max(0) as u64));
+            }
+            self.apply_snapshot(ts, &[BTreeMap::new(), BTreeMap::new()], SRC_RESYNC);
         }
         self.push(ts, Ev::resolved(0, winner));
     }
@@ -807,6 +825,54 @@ mod tests {
         snap(&mut log, T0 + 70, &[(4900, 110)], &[]);
         assert_eq!((log.stats.gaps, log.stats.adds, log.stats.book_checks), (0, 1, 1));
         assert!(log.view().open_gap.is_none());
+    }
+
+    #[test]
+    fn a_quiet_market_has_no_gap_when_nothing_changed_while_unobserved() {
+        let mut log = MarketLog::new();
+        snap(&mut log, T0, &[(4900, 100)], &[(5100, 70)]);
+        log.on_delta(T0 + 1_000, false, 4900, 120 * S);
+        let n = log.len();
+        // Observation stops at T0+60s. The snapshot after it shows the same book, last
+        // changed at T0+1s: nothing happened in between.
+        log.mark_gap(T0 + 60_000, GAP_RESTART);
+        snap(&mut log, T0 + 1_000, &[(4900, 120)], &[(5100, 70)]);
+        assert!(log.is_synced());
+        assert_eq!(log.len(), n, "no gap record, no corrections");
+        assert_eq!(log.stats.gaps, 0);
+        assert!(log.view().gaps.is_empty() && log.view().open_gap.is_none());
+        // Same book but changed since (something came and went): that was missed.
+        log.mark_gap(T0 + 120_000, GAP_RESTART);
+        snap(&mut log, T0 + 150_000, &[(4900, 120)], &[(5100, 70)]);
+        assert_eq!(log.view().gaps, vec![(T0 + 120_000, T0 + 150_000, GAP_RESTART)]);
+        assert_eq!(log.stats.resync_levels, 0);
+    }
+
+    #[test]
+    fn a_market_that_ends_while_unobserved_records_the_gap_and_drops_its_book() {
+        let mut log = MarketLog::new();
+        snap(&mut log, T0, &[(4900, 100), (4800, 40)], &[(5100, 70)]);
+        log.mark_gap(T0 + 10_000, GAP_RESTART);
+        // The recorder comes back after the market was settled and learns the outcome.
+        log.on_resolved(T0 + 400_000, WIN_UP);
+        let v = log.view();
+        assert_eq!(v.gaps, vec![(T0 + 10_000, T0 + 400_000, GAP_RESTART)]);
+        assert!(v.open_gap.is_none());
+        assert_eq!(log.depth(), [0, 0], "the last seen book is not carried past the gap");
+        let kinds: Vec<u8> = v.iter().skip(4).map(|e| e.kind()).collect();
+        assert_eq!(kinds, vec![K_GAP, K_LEVEL, K_LEVEL, K_LEVEL, K_RESOLVED]);
+        assert_eq!(log.resolved(), Some((T0 + 400_000, WIN_UP)));
+        // Reloading reproduces it.
+        let (again, _) = MarketLog::load(&log.take_pending()).unwrap();
+        assert_eq!(again.view().gaps, v.gaps);
+        assert_eq!(again.depth(), [0, 0]);
+
+        // A market that was being observed when it resolved needs none of this.
+        let mut live = MarketLog::new();
+        snap(&mut live, T0, &[(4900, 100)], &[]);
+        live.on_delta(T0 + 5, false, 4900, 0);
+        live.on_resolved(T0 + 10, WIN_UP);
+        assert_eq!((live.stats.gaps, live.stats.resync_levels), (0, 0));
     }
 
     #[test]
