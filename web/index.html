@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Polybot · BTC 5m order books</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%231a1a19'/%3E%3Crect x='3' y='8' width='4' height='5' fill='%233987e5'/%3E%3Crect x='9' y='3' width='4' height='5' fill='%23d95926'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <button class="icon-btn" id="periods-btn" type="button" title="Show or hide the list of periods" aria-label="Show or hide the list of periods">☰</button>
+    <span class="logo" aria-hidden="true"><i></i><i></i></span>
+    <span class="brand-name">polybot</span>
+    <span class="brand-sub">BTC 5-minute Up / Down · order books</span>
+  </div>
+  <div class="top-status">
+    <span class="chip" id="feed-chip" title="Market data feed"><span class="dot"></span><span id="feed-text">Connecting…</span></span>
+    <span class="chip plain" id="btc-chip" title="BTC / USD, Chainlink"><span class="chip-label">BTC</span><span id="btc-text">–</span></span>
+    <span class="chip plain" id="clock-chip" title="Your local time"><span id="clock-text">–</span></span>
+    <button class="icon-btn" id="theme-btn" type="button" title="Switch theme" aria-label="Switch theme">◐</button>
+    <button class="icon-btn" id="help-btn" type="button" title="How to read this dashboard" aria-label="Help">?</button>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="periods" aria-label="Periods">
+    <div class="periods-head">
+      <div class="day-nav">
+        <button class="icon-btn" id="day-prev" type="button" aria-label="Previous day">‹</button>
+        <button class="day-label" id="day-label" type="button" title="Jump to now">Today</button>
+        <button class="icon-btn" id="day-next" type="button" aria-label="Next day">›</button>
+      </div>
+      <div class="seg-ctl" id="list-filter" role="group" aria-label="Filter periods">
+        <button type="button" data-v="all">All</button>
+        <button type="button" data-v="open">Open</button>
+        <button type="button" data-v="settled">Settled</button>
+      </div>
+    </div>
+    <div class="period-list" id="period-list" role="listbox" aria-label="Periods of the day"></div>
+    <div class="periods-foot" id="recorder-foot"></div>
+  </aside>
+
+  <main class="center">
+    <section class="market-head">
+      <div class="market-title-row">
+        <div class="nav-btns">
+          <button class="icon-btn" id="prev-market" type="button" title="Previous period  [" aria-label="Previous period">‹</button>
+          <button class="icon-btn" id="next-market" type="button" title="Next period  ]" aria-label="Next period">›</button>
+        </div>
+        <div class="market-title">
+          <h1 id="market-title">–</h1>
+          <div class="market-sub" id="market-sub"></div>
+        </div>
+        <div class="market-chips" id="market-chips"></div>
+        <label class="follow" title="Always show the period that is live right now  (L)">
+          <input type="checkbox" id="follow-live"><span>Follow live</span>
+        </label>
+        <button class="btn" id="play-btn" type="button" title="Replay the selected moment forward  (Space)">▶ Replay</button>
+        <details class="menu" id="export-menu">
+          <summary class="btn">Export</summary>
+          <div class="menu-body" id="export-body"></div>
+        </details>
+      </div>
+      <div class="tiles" id="tiles"></div>
+    </section>
+
+    <section class="controls" aria-label="View options">
+      <div class="ctl">
+        <span class="ctl-label">Show</span>
+        <div class="seg-ctl" id="ctl-metric" role="group" aria-label="Metric">
+          <button type="button" data-v="resting" title="Orders resting in the book at each moment">Resting</button>
+          <button type="button" data-v="placed" title="New orders placed during each time step">Placed</button>
+          <button type="button" data-v="cancelled" title="Orders cancelled during each time step">Cancelled</button>
+          <button type="button" data-v="filled" title="Orders (partly) filled by trades during each time step">Filled</button>
+        </div>
+      </div>
+      <div class="ctl">
+        <span class="ctl-label">in</span>
+        <div class="seg-ctl" id="ctl-unit" role="group" aria-label="Unit">
+          <button type="button" data-v="orders" title="Number of orders (estimated from the book feed)">Orders</button>
+          <button type="button" data-v="shares" title="Number of shares">Shares</button>
+        </div>
+      </div>
+      <div class="ctl">
+        <span class="ctl-label">Books</span>
+        <div class="seg-ctl" id="ctl-books" role="group" aria-label="Tokens">
+          <button type="button" data-v="up">Up</button>
+          <button type="button" data-v="down">Down</button>
+          <button type="button" data-v="both">Both</button>
+        </div>
+      </div>
+      <div class="ctl">
+        <span class="ctl-label">Prices</span>
+        <div class="seg-ctl" id="ctl-prices" role="group" aria-label="Price range">
+          <button type="button" data-v="full" title="All prices, 0 to 1">All</button>
+          <button type="button" data-v="core" title="Hide the far ends of the book (below 5¢ and above 95¢)">5–95¢</button>
+          <button type="button" data-v="auto" title="Fit to where the market traded">Fit</button>
+        </div>
+      </div>
+      <div class="ctl">
+        <span class="ctl-label">Before period</span>
+        <div class="seg-ctl" id="ctl-pre" role="group" aria-label="Time shown before the period">
+          <button type="button" data-v="all">All</button>
+          <button type="button" data-v="6h">6h</button>
+          <button type="button" data-v="1h">1h</button>
+          <button type="button" data-v="15m">15m</button>
+          <button type="button" data-v="5m">5m</button>
+        </div>
+      </div>
+      <div class="ctl toggles">
+        <label title="Draw the mid price over the books"><input type="checkbox" id="ctl-mid"><span>Mid</span></label>
+        <label title="Draw each trade on the books"><input type="checkbox" id="ctl-trades"><span>Trades</span></label>
+        <label title="Show the BTC / USD price"><input type="checkbox" id="ctl-btc"><span>BTC</span></label>
+      </div>
+    </section>
+
+    <section class="timeline" id="timeline">
+      <div class="seg-heads" id="seg-heads">
+        <div class="seg-head" id="head-pre"><span class="seg-name">Before the period</span><span class="seg-info" id="info-pre"></span><button class="link-btn" id="reset-pre" type="button" hidden>Reset zoom</button></div>
+        <div class="seg-head" id="head-live"><span class="seg-name">The 5-minute period</span><span class="seg-info" id="info-live"></span><button class="link-btn" id="reset-live" type="button" hidden>Reset zoom</button></div>
+      </div>
+      <div class="plot-scroll" id="plot-scroll">
+        <div class="plot-wrap" id="plot-wrap">
+          <canvas id="plot"></canvas>
+          <canvas id="overlay" tabindex="0" aria-label="Order book timeline. Use the arrow keys to move the selected moment."></canvas>
+          <div class="splitter" id="splitter" role="separator" aria-orientation="vertical" aria-label="Drag to resize the two time ranges" tabindex="0" title="Drag to give more room to either side"><span></span></div>
+          <div class="tooltip" id="tooltip" hidden></div>
+          <div class="plot-msg" id="plot-msg" hidden></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <aside class="inspector" aria-label="Details">
+    <section class="card">
+      <div class="card-head">
+        <h2 id="ladder-title">Order book</h2>
+        <div class="seg-ctl small" id="ctl-ladder" role="group" aria-label="Token">
+          <button type="button" data-v="up">Up</button>
+          <button type="button" data-v="down">Down</button>
+        </div>
+      </div>
+      <div class="ladder-when" id="ladder-when"></div>
+      <div class="ladder-cols"><span>Buy orders</span><span>Price</span><span>Sell orders</span></div>
+      <div class="ladder" id="ladder" role="table" aria-label="Order book at the selected moment"></div>
+      <div class="ladder-foot" id="ladder-foot"></div>
+    </section>
+    <section class="card" id="level-card" hidden>
+      <div class="card-head">
+        <h2 id="level-title">Price level</h2>
+        <button class="link-btn" id="level-clear" type="button">Clear</button>
+      </div>
+      <div class="level-body" id="level-body"></div>
+    </section>
+    <section class="card">
+      <div class="card-head"><h2>Trades in this period</h2></div>
+      <div id="trade-table"></div>
+    </section>
+    <section class="card">
+      <div class="card-head"><h2>Recording</h2></div>
+      <div id="quality"></div>
+    </section>
+  </aside>
+</div>
+
+<dialog id="help" aria-labelledby="help-title">
+  <form method="dialog">
+    <div class="help-head"><h2 id="help-title">How to read this dashboard</h2><button class="icon-btn" aria-label="Close">×</button></div>
+    <div class="help-body">
+      <h3>What is recorded</h3>
+      <p>Every BTC 5-minute Up / Down market on polymarket.com is recorded from the moment Polymarket creates it (about 24 hours before its period) until it is settled: every change to its order book and every trade.</p>
+      <h3>The two sides of the timeline</h3>
+      <p>The left part is the time <b>before the period</b> (up to 24 hours), the right part is <b>the 5 minutes themselves</b> plus the settlement that follows. Drag the bar between them to give either side more room. Drag across a chart to zoom into a time range, double-click to zoom back out, and scroll to zoom around the pointer. Hold Shift while scrolling over a book to zoom the price axis.</p>
+      <h3>Colours</h3>
+      <p><span class="key buy"></span><b>Blue is buy orders</b> (bids) and <span class="key sell"></span><b>orange is sell orders</b> (asks), everywhere. The stronger the colour, the more there is; each book carries its own scale. Up and Down are never told apart by colour: each has its own labelled chart.</p>
+      <h3>Up and Down are one book</h3>
+      <p>Polymarket keeps both tokens in a single book: a buy order for Up at 40¢ is the same order as a sell order for Down at 60¢. The Down book is therefore the Up book mirrored. Both are shown because both are how traders think.</p>
+      <h3>Orders vs shares</h3>
+      <p>Polymarket publishes the number of <b>shares</b> resting at each price, not the individual orders. The number of <b>orders</b> is reconstructed from the feed: every increase at a price is a new order, a decrease of exactly that size is that order being cancelled, and a decrease that coincides with a trade is a fill. On live markets about 98% of removals match a known order exactly. Liquidity that was already resting when recording began counts as one order, so counts are a lower bound until that liquidity has turned over.</p>
+      <h3>Inspecting a moment and a price</h3>
+      <p>Move the pointer over the timeline to see the book at that moment on the right. Click to pin the moment; click a price (in a book or in the ladder) to chart that single price level from beginning to end, for Up and for Down, buys and sells. Press <kbd>←</kbd> <kbd>→</kbd> to step through time, <kbd>Space</kbd> to replay, <kbd>Esc</kbd> to release, <kbd>[</kbd> <kbd>]</kbd> for the previous and next period.</p>
+    </div>
+  </form>
+</dialog>
+<script type="module" src="main.js"></script>
+</body>
+</html>
