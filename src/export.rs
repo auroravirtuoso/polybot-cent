@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 
 use crate::agg::{FLOW_FIELDS, Frames, SUM_FIELDS};
 use crate::book::Class;
+use crate::btc::{Prices, SRC_ESTIMATE, SRC_STREAM};
 use crate::event::{
     GAP_DESYNC, GAP_DISCONNECT, GAP_RESTART, GAP_START, K_GAP, K_LEVEL, K_RESOLVED, K_TICK, K_TRADE, SRC_SNAPSHOT,
 };
@@ -176,15 +177,18 @@ pub fn levels_csv(f: &Frames, emit: impl FnMut(Vec<u8>) -> bool) {
     out.flush();
 }
 
-/// One row per bucket with the summary series (and the BTC price when available).
-pub fn summary_csv(f: &Frames, btc: Option<&[f32]>, emit: impl FnMut(Vec<u8>) -> bool) {
+/// One row per bucket with the summary series, the BTC spot price and its 60-second
+/// TWAP (when available). `btc_twap_src` tells a recorded TWAP (`stream`) from one
+/// reconstructed from the spot price (`estimate`).
+pub fn summary_csv(f: &Frames, prices: &Prices, emit: impl FnMut(Vec<u8>) -> bool) {
+    let at = |series: &Option<Vec<f32>>, k: usize| series.as_ref().and_then(|s| s.get(k)).copied().filter(|v| !v.is_nan());
     let mut out = Out::new(emit);
     out.buf.push_str("bucket_start_utc,bucket_start_ms");
     for name in SUM_FIELDS {
         out.buf.push(',');
         out.buf.push_str(name);
     }
-    out.buf.push_str(",btc_usd\n");
+    out.buf.push_str(",btc_usd,btc_twap_usd,btc_twap_src\n");
     for k in 0..f.n {
         let ts = f.t0 + k as i64 * f.bucket;
         let _ = write!(out.buf, "{},{ts}", iso_ms(ts));
@@ -193,10 +197,16 @@ pub fn summary_csv(f: &Frames, btc: Option<&[f32]>, emit: impl FnMut(Vec<u8>) ->
             out.buf.push_str(&num(s[k]));
         }
         out.buf.push(',');
-        if let Some(v) = btc.and_then(|b| b.get(k)) {
-            out.buf.push_str(&num(*v));
+        if let Some(v) = at(&prices.btc, k) {
+            out.buf.push_str(&num(v));
         }
-        out.buf.push('\n');
+        let twap = at(&prices.twap, k).map(|v| (v, SRC_STREAM)).or_else(|| at(&prices.twap_est, k).map(|v| (v, SRC_ESTIMATE)));
+        match twap {
+            Some((v, src)) => {
+                let _ = writeln!(out.buf, ",{},{src}", num(v));
+            }
+            None => out.buf.push_str(",,\n"),
+        }
         if !out.row_done() {
             return;
         }
@@ -278,15 +288,24 @@ mod tests {
     fn summary_export_has_one_row_per_bucket() {
         let v = log().view();
         let f = aggregate(&v, &Request { t0: T0, bucket: 1_000, n: 3, limit_ts: i64::MAX });
-        let btc = [64_000.5f32, f32::NAN, 64_002.0];
-        let csv = collect(|e| summary_csv(&f, Some(&btc), e));
+        let prices = Prices {
+            btc: Some(vec![64_000.5, f32::NAN, 64_002.0]),
+            twap: Some(vec![f32::NAN, f32::NAN, 63_990.25]),
+            twap_est: Some(vec![63_988.5, f32::NAN, f32::NAN]),
+        };
+        let csv = collect(|e| summary_csv(&f, &prices, e));
         let rows: Vec<&str> = csv.lines().collect();
         assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0].split(',').count(), 2 + SUM_FIELDS.len() + 1);
+        assert!(rows[0].ends_with(",btc_usd,btc_twap_usd,btc_twap_src"));
+        assert_eq!(rows[0].split(',').count(), 2 + SUM_FIELDS.len() + 3);
         assert!(rows.iter().all(|r| r.split(',').count() == rows[0].split(',').count()));
         assert!(rows[1].starts_with("2026-11-17T15:00:00.000Z,1794927600000,0.49,0.51,130,70,"));
-        assert!(rows[1].ends_with(",64000.5"));
-        assert!(rows[2].ends_with(","), "NaN is written as an empty cell: {}", rows[2]);
+        assert!(rows[1].ends_with(",64000.5,63988.5,estimate"), "{}", rows[1]);
+        assert!(rows[2].ends_with(",,,"), "NaN is written as an empty cell: {}", rows[2]);
+        assert!(rows[3].ends_with(",64002,63990.25,stream"), "the recorded TWAP: {}", rows[3]);
+        // Without any price the columns are still there.
+        let csv = collect(|e| summary_csv(&f, &Prices::default(), e));
+        assert!(csv.lines().skip(1).all(|r| r.ends_with(",,,") && r.split(',').count() == 2 + SUM_FIELDS.len() + 3));
     }
 
     #[test]

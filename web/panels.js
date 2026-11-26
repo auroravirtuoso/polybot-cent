@@ -2,7 +2,7 @@
 // price-level card, trade table, recording notes and the export menu.
 
 import { $, el, clear, on, emit, settings, setSetting, clamp, compact, num, usd, cents, clock, dayLabel, duration, mmss, bytes, PRICE_SCALE } from './util.js';
-import { tl, now, focus, bookAt, levelAt, selectLevel } from './timeline.js';
+import { tl, now, focus, bookAt, levelAt, selectLevel, liveTwap } from './timeline.js';
 
 // ---- market state ------------------------------------------------------------------
 
@@ -133,13 +133,17 @@ export function renderPulse(p, error) {
     text.textContent = `✓ Recording · ${rate}`;
   }
   $('#btc-text').textContent = p.btc ? usd(p.btc[1], 2) : 'no price';
+  // Without a tick of the recorder's own (the TWAP stream is down or gone), the value
+  // the chart of the running period has: as a rule one reconstructed from spot.
+  const tw = p.twap ? [p.twap[1], false] : liveTwap();
+  $('#twap-text').textContent = tw ? `${tw[1] ? '≈ ' : ''}${usd(tw[0], 2)}` : 'no price';
   $('#clock-text').textContent = clock(p.now);
 }
 
 // ---- market header -----------------------------------------------------------------
 
-function tile(label, value, note, cls = '') {
-  return el('div', { class: `tile ${cls}` }, el('div', { class: 't-label', text: label }), el('div', { class: 't-value', text: value }), el('div', { class: 't-note', text: note || ' ' }));
+function tile(label, value, note, cls = '', title = null) {
+  return el('div', { class: `tile ${cls}`, title }, el('div', { class: 't-label', text: label }), el('div', { class: 't-value', text: value }), el('div', { class: 't-note', text: note || ' ' }));
 }
 
 export function renderHeader(m, extra, hot) {
@@ -173,8 +177,40 @@ export function renderHeader(m, extra, hot) {
   } else {
     tiles.append(tile('Up price now', '–', 'no two-sided book'));
   }
+  // What decides the market: the 60 s TWAP against its value at the start. A live
+  // value only means something while the period runs; after it, only the final one.
+  const beat = extra?.twap_open, finalPx = extra?.twap_close;
+  const twap = finalPx ?? (p === 'live' ? extra?.twap_now : null);
   const open = extra?.btc_open, close = extra?.btc_close, live = extra?.btc_now;
-  if (open != null && (close != null || live != null) && p !== 'upcoming') {
+  const about = ' Estimated: reconstructed from recorded spot prices, typically within a few cents, a dollar or more when the price moves fast.';
+  if (beat != null && p !== 'upcoming' && (twap != null || p !== 'live')) {
+    const exact = extra.twap_open_src === 'stream' && (finalPx != null ? extra.twap_close_src === 'stream' : !extra.twap_now_est);
+    const d = twap != null ? twap - beat : null;
+    // The side the two values give is only as good as they are: where it is not the
+    // side the market settled on, the settlement is what counts.
+    const won = finalPx != null && (m.winner === 'Up' || m.winner === 'Down') ? m.winner : null;
+    const side = d == null ? null : d >= 0 ? 'Up' : 'Down';
+    const split = won != null && won !== side;
+    const est = (is) => (is ? ' (estimated)' : '');
+    let cur;
+    if (twap == null) cur = now() - m.end_ms < 20_000 ? 'the final price arrives a few seconds after the end' : 'no final price';
+    else if (finalPx == null) cur = `60 s TWAP now ${usd(twap, 2)}${est(extra.twap_now_est)}: ${side} as it stands`;
+    else {
+      cur = `final price ${usd(twap, 2)}${est(extra.twap_close_src === 'estimate')}`;
+      if (split) cur += `${exact ? '' : ': too close for reconstructed prices to tell the side'}. The market settled ${won}`;
+      else cur += `: ${side}${exact || won ? '' : ' by this estimate'}`;
+    }
+    // The tile is narrow: "≈" marks an estimate, and the tooltip has the exact numbers
+    // and what "estimated" means.
+    tiles.append(tile(
+      'TWAP vs to beat', d == null ? '–' : `${exact ? '' : '≈ '}${split ? '±' : d >= 0 ? '+' : '−'}${usd(Math.abs(d), 2)}`,
+      split ? `settled ${outcome(m)}` : `${usd(beat)} → ${usd(twap)}`, '',
+      `Price to beat ${usd(beat, 2)}${est(extra.twap_open_src === 'estimate')}, ${cur}.${exact ? '' : about}`,
+    ));
+  } else if (beat == null && p === 'live' && extra?.twap_now != null && now() - m.start_ms < 20_000) {
+    // The price to beat is the TWAP tick stamped with the start; it is a few seconds behind.
+    tiles.append(tile('TWAP vs to beat', '–', 'waiting for the price to beat', '', `60 s TWAP now ${usd(extra.twap_now, 2)}. The price to beat is its value at the start of the period, which arrives a few seconds later.`));
+  } else if (open != null && (close != null || live != null) && p !== 'upcoming') {
     const cur = close ?? live;
     const d = cur - open;
     tiles.append(tile(close != null ? 'BTC over the period' : 'BTC since the start', `${d >= 0 ? '+' : '−'}${usd(Math.abs(d), 2)}`, `${usd(open)} → ${usd(cur)}`));
@@ -366,12 +402,20 @@ export function renderTrades(m) {
   box.append(el('table', { class: 'kv' }, el('thead', {}, el('tr', {}, el('th', { text: 'By the taker' }), el('th', { text: 'Trades' }), el('th', { text: 'Shares' }))), body));
 }
 
-export function renderQuality(m, h) {
+export function renderQuality(m, h, extra) {
   const box = clear($('#quality'));
   if (!m) return;
   const p = (...parts) => box.append(el('p', {}, ...parts));
+  // What the market resolves on, as Polymarket declares it.
+  const src = extra?.resolution_source ?? m.resolution_source;
+  const resolves = () => {
+    if (!src) return;
+    if (src.includes('twap-60s')) p('Resolves on ', el('b', { text: 'Chainlink BTC/USD 60 s TWAP' }), ': Up if the TWAP at the end is at or above the TWAP at the start.');
+    else p(el('span', { class: 'q-warn' }, el('b', { text: '! Does not resolve on the 60 s TWAP' }), ` but on ${src}: the TWAP chart does not describe the outcome of this market.`));
+  };
   if (!m.first_ts) {
     p('Nothing has been recorded for this period yet.');
+    resolves();
     return;
   }
   const cov = coverage(m);
@@ -385,6 +429,7 @@ export function renderQuality(m, h) {
     if (all > 0) p(el('b', { text: `${((est.exact / all) * 100).toFixed(1)}%` }), ` of ${compact(all)} cancellations matched a known order exactly — the basis of the order counts.`);
   }
   p(`${num(m.events)} events · ${bytes(m.bytes)} ${m.finalized ? 'compressed on disk' : 'so far'}.`);
+  resolves();
 }
 
 let exportKey = '';
@@ -406,7 +451,7 @@ export function renderExport(m) {
     const q = `t0=${d.t0}&t1=${d.t1}&bucket=${d.bucket}`;
     box.append(
       link(`Book by price — ${name}`, `orders and shares at every price, per step, Up and Down · as shown`, `${base}?kind=levels&${q}`),
-      link(`Totals per step — ${name}`, `depth, order flow, trades, BTC · as shown`, `${base}?kind=summary&${q}`),
+      link(`Totals per step — ${name}`, `depth, order flow, trades, BTC spot and 60 s TWAP · as shown`, `${base}?kind=summary&${q}`),
     );
   }
 }
@@ -414,7 +459,7 @@ export function renderExport(m) {
 // ---- controls ----------------------------------------------------------------------
 
 const SEG_CTLS = { 'ctl-metric': 'metric', 'ctl-unit': 'unit', 'ctl-books': 'books', 'ctl-prices': 'prices', 'ctl-pre': 'preWindow', 'ctl-ladder': 'ladderToken', 'list-filter': 'listFilter' };
-const CHECKS = { 'ctl-mid': 'showMid', 'ctl-trades': 'showTrades', 'ctl-btc': 'showBtc', 'follow-live': 'follow' };
+const CHECKS = { 'ctl-mid': 'showMid', 'ctl-trades': 'showTrades', 'ctl-btc': 'showBtc', 'ctl-twap': 'showTwap', 'follow-live': 'follow' };
 
 function syncControls() {
   for (const [id, key] of Object.entries(SEG_CTLS)) {

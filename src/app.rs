@@ -10,11 +10,11 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc, watch};
 
-use crate::btc::Btc;
+use crate::btc::Ticks;
 use crate::config::Config;
 use crate::event::{GAP_RESTART, WIN_UNKNOWN};
 use crate::feed::Feed;
-use crate::gamma::Gamma;
+use crate::gamma::{Gamma, GammaMarket};
 use crate::ingest::NewMarket;
 use crate::mlog::{LogView, MarketLog};
 use crate::registry::{Market, MarketMeta, PERIOD_MS, Registry, id_from_slug, winner_name};
@@ -57,7 +57,10 @@ pub struct App {
     pub cfg: Config,
     pub reg: Arc<Registry>,
     pub store: Arc<Store>,
-    pub btc: Arc<Btc>,
+    /// BTC/USD spot price.
+    pub btc: Arc<Ticks>,
+    /// Its 60-second TWAP, which the markets resolve on.
+    pub twap: Arc<Ticks>,
     pub feed: Feed,
     pub gamma: Gamma,
     pub started_ms: i64,
@@ -69,18 +72,20 @@ pub struct App {
     pub frames_per_sec: AtomicU64,
     /// Limits concurrent log replays for the HTTP API.
     pub agg_slots: Arc<Semaphore>,
-    /// Period ids Gamma did not return, with the time to ask again.
+    /// Period ids Gamma did not return (or returned without what was asked for), with
+    /// the time to ask again.
     retry_after: Mutex<HashMap<i64, i64>>,
 }
 
 impl App {
-    pub fn new(cfg: Config, reg: Arc<Registry>, store: Arc<Store>, btc: Arc<Btc>, feed: Feed) -> Result<App> {
+    pub fn new(cfg: Config, reg: Arc<Registry>, store: Arc<Store>, btc: Arc<Ticks>, twap: Arc<Ticks>, feed: Feed) -> Result<App> {
         let gamma = Gamma::new(&cfg.gamma_url)?;
         Ok(App {
             cfg,
             reg,
             store,
             btc,
+            twap,
             feed,
             gamma,
             started_ms: now_ms(),
@@ -133,15 +138,18 @@ impl App {
         let now = now_ms();
         let first = (now - LOOKBACK_MS).div_euclid(PERIOD_MS) * 300;
         let last = (now + LOOKAHEAD_MS).div_euclid(PERIOD_MS) * 300;
-        let missing: Vec<i64> = {
+        let (missing, unsourced): (Vec<i64>, Vec<i64>) = {
             let retry = self.retry_after.lock();
-            (first..=last)
-                .step_by(300)
-                .filter(|id| !self.reg.knows(*id) && retry.get(id).is_none_or(|at| *at <= now))
-                .collect()
+            let due = |id: &i64| retry.get(id).is_none_or(|at| *at <= now);
+            let missing = (first..=last).step_by(300).filter(|id| !self.reg.knows(*id) && due(id)).collect();
+            // Markets known without their resolution source (announced by the feed, or
+            // recorded before it was kept) are asked for in the same request.
+            let lacks = |m: &Arc<Market>| due(&m.id) && m.details.lock().resolution_source.is_none();
+            (missing, self.reg.active().iter().filter(|m| lacks(m)).map(|m| m.id).collect())
         };
-        if !missing.is_empty() {
-            let found = self.gamma.by_ids(&missing, false).await?;
+        if !missing.is_empty() || !unsourced.is_empty() {
+            let found = self.gamma.by_ids(&[missing.as_slice(), unsourced.as_slice()].concat(), false).await?;
+            self.note_sources(&found);
             let items: Vec<(MarketMeta, Option<u16>)> = found.iter().filter_map(|g| Some((g.to_meta()?, g.tick_bp()))).collect();
             let seen: Vec<i64> = items.iter().map(|(m, _)| m.id).collect();
             let added = self.add_markets(items);
@@ -156,6 +164,15 @@ impl App {
                 let wait = if id * 1000 > now { 45_000 } else { 3_600_000 };
                 retry.insert(*id, now + wait);
             }
+            // A market Gamma names no source for is not worth asking about often. One it
+            // does not list yet (the feed announced it a moment ago) is, like a missing one.
+            for id in unsourced {
+                if self.reg.get_active(id).is_some_and(|m| m.details.lock().resolution_source.is_none()) {
+                    let listed = found.iter().any(|g| id_from_slug(&g.slug) == Some(id));
+                    let wait = if id * 1000 > now && !listed { 45_000 } else { 3_600_000 };
+                    retry.insert(id, now + wait);
+                }
+            }
         }
 
         let overdue: Vec<Arc<Market>> = self
@@ -166,7 +183,9 @@ impl App {
             .collect();
         if !overdue.is_empty() {
             let ids: Vec<i64> = overdue.iter().map(|m| m.id).collect();
-            for g in self.gamma.by_ids(&ids, true).await? {
+            let found = self.gamma.by_ids(&ids, true).await?;
+            self.note_sources(&found);
+            for g in found {
                 let (Some(id), Some(winner)) = (id_from_slug(&g.slug), g.winner()) else { continue };
                 if let Some(m) = self.reg.get_active(id) {
                     let ts = g.closed_ms().unwrap_or(now).max(m.end_ms);
@@ -185,6 +204,24 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Keep the resolution source Gamma reports for markets recorded without one.
+    fn note_sources(&self, found: &[GammaMarket]) {
+        let mut filled = false;
+        for g in found {
+            let (Some(id), Some(source)) = (id_from_slug(&g.slug), g.source()) else { continue };
+            let Some(m) = self.reg.get_active(id) else { continue };
+            let mut d = m.details.lock();
+            if d.resolution_source.is_none() {
+                d.resolution_source = Some(source.to_string());
+                d.meta_dirty = true;
+                filled = true;
+            }
+        }
+        if filled {
+            self.reg.bump();
+        }
     }
 
     // ---- persistence -------------------------------------------------------------------
@@ -379,15 +416,16 @@ pub async fn rate_loop(app: Arc<App>, mut shutdown: watch::Receiver<bool>) {
 /// Dedicated thread for blocking file work. Runs until `stop` is set, then does one
 /// last flush so nothing buffered is lost.
 pub fn writer_loop(app: Arc<App>, stop: Arc<AtomicBool>) {
-    let mut last_btc = Instant::now();
+    let mut last_prices = Instant::now();
     let mut last_usage: Option<Instant> = None;
     let mut last_prune: Option<Instant> = None;
     loop {
         let stopping = stop.load(Ordering::Relaxed);
         app.flush();
-        if stopping || last_btc.elapsed() >= Duration::from_secs(5) {
+        if stopping || last_prices.elapsed() >= Duration::from_secs(5) {
             app.btc.flush();
-            last_btc = Instant::now();
+            app.twap.flush();
+            last_prices = Instant::now();
         }
         if stopping {
             return;
@@ -425,7 +463,7 @@ pub mod testutil {
         let cfg = Config::try_parse_from(args).unwrap();
         let store = Arc::new(Store::open(dir).unwrap());
         let reg = Arc::new(Registry::new(2));
-        App::new(cfg, reg, store, Arc::new(Btc::new(None)), Feed::idle()).unwrap()
+        App::new(cfg, reg, store, Arc::new(Ticks::new(None)), Arc::new(Ticks::new(None)), Feed::idle()).unwrap()
     }
 
     pub fn meta(id: i64) -> MarketMeta {
@@ -604,6 +642,40 @@ mod tests {
         trade_a_little(&b, ID, now_ms());
         b.flush();
         assert!(MarketLog::load(&b.store.read_events(ID).unwrap().unwrap()).unwrap().0.len() > 0);
+    }
+
+    #[test]
+    fn resolution_source_is_filled_in_when_gamma_reports_it() {
+        const TWAP: &str = "https://data.chain.link/streams/btc-usd-twap-60s-streams";
+        let tmp = TempDir::new("app-source");
+        let a = app(&tmp.0, &[]);
+        let mut known = meta(ID);
+        known.resolution_source = Some("https://data.chain.link/streams/btc-usd".into());
+        a.add_markets(vec![(known, None), (meta(ID + 300), None)]);
+        a.flush();
+        assert_eq!(a.reg.meta(ID + 300).unwrap().resolution_source, None);
+        let gamma = |id: i64, source: &str| -> GammaMarket {
+            serde_json::from_value(serde_json::json!({"slug": format!("btc-updown-5m-{id}"), "resolutionSource": source})).unwrap()
+        };
+        let rev = a.reg.rev();
+        a.note_sources(&[gamma(ID, TWAP), gamma(ID + 300, TWAP), gamma(ID + 600, TWAP)]);
+        assert!(a.reg.rev() > rev);
+        assert_eq!(a.reg.meta(ID).unwrap().resolution_source.as_deref(), Some("https://data.chain.link/streams/btc-usd"), "a known source is kept");
+        assert_eq!(a.reg.meta(ID + 300).unwrap().resolution_source.as_deref(), Some(TWAP));
+        // Nothing new: nothing changes.
+        let rev = a.reg.rev();
+        a.note_sources(&[gamma(ID + 300, "https://example.com/other"), gamma(ID + 300, "")]);
+        assert_eq!(a.reg.rev(), rev);
+        assert_eq!(a.reg.meta(ID + 300).unwrap().resolution_source.as_deref(), Some(TWAP));
+        // It is written with the metadata and survives a restart and finalization.
+        a.flush();
+        let b = app(&tmp.0, &[]);
+        b.recover().unwrap();
+        b.reg.get_active(ID + 300).unwrap().log.lock().on_resolved(now_ms(), WIN_UP);
+        b.flush();
+        let Some(Source::Archived(done)) = b.reg.find(ID + 300) else { panic!("market should be archived") };
+        assert_eq!(done.resolution_source.as_deref(), Some(TWAP));
+        assert_eq!(b.store.scan().iter().map(|m| m.resolution_source.is_some()).collect::<Vec<_>>(), vec![true, true]);
     }
 
     #[test]

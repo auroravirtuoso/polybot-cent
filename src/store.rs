@@ -6,7 +6,8 @@
 //!   markets/<YYYY-MM-DD>/<id>.json market metadata
 //!   markets/<YYYY-MM-DD>/<id>.ev   event log of a market still being recorded
 //!   markets/<YYYY-MM-DD>/<id>.ev.gz  event log of a finished market
-//!   btc/<YYYY-MM-DD>.bin           BTC/USD reference price ticks
+//!   btc/<YYYY-MM-DD>.bin           BTC/USD spot price ticks
+//!   twap/<YYYY-MM-DD>.bin          BTC/USD 60-second TWAP ticks
 //! ```
 //! `<id>` is the period start in unix seconds; the day is the UTC day of that start.
 
@@ -31,6 +32,7 @@ impl Store {
         let root = root.into();
         fs::create_dir_all(root.join("markets")).with_context(|| format!("creating {}", root.display()))?;
         fs::create_dir_all(root.join("btc"))?;
+        fs::create_dir_all(root.join("twap"))?;
         Ok(Store { root })
     }
 
@@ -40,6 +42,10 @@ impl Store {
 
     pub fn btc_dir(&self) -> PathBuf {
         self.root.join("btc")
+    }
+
+    pub fn twap_dir(&self) -> PathBuf {
+        self.root.join("twap")
     }
 
     fn market_dir(&self, id: i64) -> PathBuf {
@@ -149,7 +155,7 @@ impl Store {
         dirs
     }
 
-    /// Delete market days and BTC files that ended before `cutoff_ms`. Returns the
+    /// Delete market days and price files that ended before `cutoff_ms`. Returns the
     /// number of day directories removed.
     pub fn prune_before(&self, cutoff_ms: i64) -> Result<usize> {
         let mut removed = 0;
@@ -161,7 +167,8 @@ impl Store {
                 removed += 1;
             }
         }
-        if let Ok(rd) = fs::read_dir(self.btc_dir()) {
+        for prices in [self.btc_dir(), self.twap_dir()] {
+            let Ok(rd) = fs::read_dir(prices) else { continue };
             for e in rd.flatten() {
                 let p = e.path();
                 let end = p.file_stem().and_then(|n| n.to_str()).and_then(day_end);
@@ -261,6 +268,17 @@ mod tests {
         assert_eq!(all.iter().map(|m| m.id).collect::<Vec<_>>(), vec![ID, ID + 300, ID + 86_400]);
         assert_eq!(all[0].winner.as_deref(), Some("Down"));
         assert_eq!(all[0].question, "Bitcoin Up or Down?");
+        assert_eq!(all[0].resolution_source, None);
+        // Files written before a field existed still load; the field is simply empty.
+        let old = r#"{"id":1794928200,"slug":"btc-updown-5m-1794928200","condition_id":"0xc","up_token":"u","down_token":"d","question":"q","start_ms":1794928200000,"end_ms":1794928500000,"created_ms":null,"accepting_ms":null,"first_ts":null,"last_ts":null,"resolved_ms":1794928640000,"winner":"Up","finalized":true,"stats":{"events":7},"est":{"exact":1,"base":0,"fifo":0},"bytes":12}"#;
+        fs::write(tmp.0.join("markets/2026-11-17/1794928200.json"), old).unwrap();
+        m.id = ID + 900;
+        m.resolution_source = Some("https://data.chain.link/streams/btc-usd-twap-60s-streams".into());
+        store.write_meta(&m).unwrap();
+        let all = store.scan();
+        assert_eq!(all.iter().map(|m| m.id).collect::<Vec<_>>(), vec![ID, ID + 300, ID + 600, ID + 900, ID + 86_400]);
+        assert_eq!((all[2].winner.as_deref(), all[2].stats.events, all[2].resolution_source.as_deref()), (Some("Up"), 7, None));
+        assert_eq!(all[3].resolution_source.as_deref(), Some("https://data.chain.link/streams/btc-usd-twap-60s-streams"));
     }
 
     #[test]
@@ -312,15 +330,19 @@ mod tests {
         let store = Store::open(&tmp.0).unwrap();
         for d in 0..4 {
             store.write_meta(&meta(ID + d * 86_400)).unwrap();
-            fs::write(store.btc_dir().join(format!("{}.bin", day_string((ID + d * 86_400) * 1000))), b"x").unwrap();
+            for dir in [store.btc_dir(), store.twap_dir()] {
+                fs::write(dir.join(format!("{}.bin", day_string((ID + d * 86_400) * 1000))), b"x").unwrap();
+            }
         }
         // Cutoff in the middle of the third day: the first two days are entirely older.
         let cutoff = (ID + 2 * 86_400) * 1000;
         assert_eq!(store.prune_before(cutoff).unwrap(), 2);
         assert_eq!(store.scan().iter().map(|m| m.id).collect::<Vec<_>>(), vec![ID + 2 * 86_400, ID + 3 * 86_400]);
-        let mut btc: Vec<String> = fs::read_dir(store.btc_dir()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
-        btc.sort();
-        assert_eq!(btc, vec!["2026-11-19.bin", "2026-11-20.bin"]);
+        for dir in [store.btc_dir(), store.twap_dir()] {
+            let mut left: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+            left.sort();
+            assert_eq!(left, vec!["2026-11-19.bin", "2026-11-20.bin"]);
+        }
         assert_eq!(store.prune_before(0).unwrap(), 0);
     }
 

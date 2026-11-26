@@ -29,7 +29,7 @@ use clap::Parser;
 use tokio::sync::{mpsc, watch};
 
 use crate::app::App;
-use crate::btc::Btc;
+use crate::btc::Ticks;
 use crate::config::{Config, Credentials};
 use crate::feed::Feed;
 use crate::registry::Registry;
@@ -70,8 +70,10 @@ async fn run(cfg: Config) -> Result<()> {
 
     let store = Arc::new(Store::open(&cfg.data_dir)?);
     let reg = Arc::new(Registry::new(cfg.shards as usize));
-    let btc = Arc::new(Btc::new((!cfg.no_btc).then(|| store.btc_dir())));
+    let btc = Arc::new(Ticks::new((!cfg.no_btc).then(|| store.btc_dir())));
+    let twap = Arc::new(Ticks::new((!cfg.no_btc).then(|| store.twap_dir())));
     btc.load_recent(timeutil::now_ms());
+    twap.load_recent(timeutil::now_ms());
 
     // Bind first: a busy port should fail fast, before any recording starts.
     let addr = SocketAddr::new(cfg.bind, cfg.port);
@@ -82,17 +84,22 @@ async fn run(cfg: Config) -> Result<()> {
 
     // Markets left open by a previous run must be registered before the feed starts,
     // so the first connection already subscribes to them.
-    let pre = App::new(cfg.clone(), reg.clone(), store.clone(), btc.clone(), Feed::idle())?;
+    let pre = App::new(cfg.clone(), reg.clone(), store.clone(), btc.clone(), twap.clone(), Feed::idle())?;
     pre.recover()?;
     drop(pre);
 
     let (feed, mut tasks) = Feed::start(cfg.clob_ws_url.clone(), reg.clone(), cfg.hot as usize, new_tx, shutdown_rx.clone());
-    let app = Arc::new(App::new(cfg.clone(), reg, store, btc.clone(), feed)?);
+    let app = Arc::new(App::new(cfg.clone(), reg, store, btc.clone(), twap.clone(), feed)?);
 
     tasks.push(tokio::spawn(app::discovery_loop(app.clone(), new_rx, shutdown_rx.clone())));
     tasks.push(tokio::spawn(app::rate_loop(app.clone(), shutdown_rx.clone())));
     if !cfg.no_btc {
-        tasks.push(tokio::spawn(btc::run(btc, shutdown_rx.clone())));
+        // One connection per stream: the topics are deprecated, and losing one of them
+        // must not take the other down. The TWAP decides the markets and is received
+        // twice, so that a tick one connection loses is not missing at a period boundary.
+        tasks.push(tokio::spawn(btc::run(&btc::SPOT, btc, shutdown_rx.clone())));
+        tasks.push(tokio::spawn(btc::run(&btc::TWAP, twap.clone(), shutdown_rx.clone())));
+        tasks.push(tokio::spawn(btc::run(&btc::TWAP_SPARE, twap, shutdown_rx.clone())));
     }
     let stop_writer = Arc::new(AtomicBool::new(false));
     let writer = {

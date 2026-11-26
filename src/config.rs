@@ -36,7 +36,7 @@ pub struct Config {
     #[arg(long, env = "POLYBOT_HOT", default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=4))]
     pub hot: u8,
 
-    /// Do not record the BTC/USD reference price.
+    /// Do not record the BTC/USD reference prices (spot and TWAP).
     #[arg(long, env = "POLYBOT_NO_BTC")]
     pub no_btc: bool,
 

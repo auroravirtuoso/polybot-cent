@@ -176,7 +176,7 @@ pub fn frames_capture(path: &str, id: i64, t0: i64, bucket: i64, n: usize, out: 
     let t = std::time::Instant::now();
     let frames = crate::agg::aggregate(&view, &crate::agg::Request { t0, bucket, n, limit_ts: i64::MAX });
     let agg_us = t.elapsed().as_micros();
-    let bytes = frames.encode(serde_json::json!({ "id": id }), None);
+    let bytes = frames.encode(serde_json::json!({ "id": id }), &crate::btc::Prices::default());
     eprintln!("aggregate: n={} tracks={} trades={} in {} us, {} bytes", frames.n, frames.tracks.len(), frames.trades.len(), agg_us, bytes.len());
     std::fs::write(out, bytes)?;
     Ok(())

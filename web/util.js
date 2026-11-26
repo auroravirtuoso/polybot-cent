@@ -57,6 +57,7 @@ const DEFAULTS = {
   showMid: true,
   showTrades: false,
   showBtc: true,
+  showTwap: true,
   theme: 'auto',        // auto | light | dark
   ladderToken: 'up',
   listFilter: 'all',    // all | open | settled

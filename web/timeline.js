@@ -29,13 +29,14 @@ const METRIC_NAME = { resting: 'resting', placed: 'placed', cancelled: 'cancelle
 const TOKEN_NAME = { up: 'UP', down: 'DOWN' };
 
 function mkSeg(name) {
-  return { name, d0: 0, d1: 1, v0: 0, v1: 1, x0: 0, w: 0, data: null, pending: null, pendingKey: '', tailBusy: false, error: null, cache: new Map() };
+  return { name, d0: 0, d1: 1, v0: 0, v1: 1, x0: 0, w: 0, data: null, pending: null, pendingKey: '', tailBusy: false, tails: 0, error: null, cache: new Map() };
 }
 
 export const tl = {
   market: null,
   offset: 0,                 // server clock minus local clock, ms
   segs: { pre: mkSeg('pre'), live: mkSeg('live') },
+  ref: {},                   // the market's reference prices, see setRef
   rows: [],
   cursor: null,              // { seg, t, pinned, rowId, price }
   level: null,               // selected price (bp), charted for both tokens
@@ -186,6 +187,7 @@ export function setMarket(m) {
   const { pre, live } = tl.segs;
   if (!same) {
     for (const s of segList()) resetSeg(s);
+    tl.ref = {};
     tl.cursor = null;
     tl.level = null;
     stopPlay();
@@ -236,7 +238,20 @@ function want(seg) {
   return { t0, bucket, n, key: `${m.id}:${t0}:${bucket}:${n}` };
 }
 
-const isComplete = (h, d) => !h.live || h.now >= d.t1 + 2000;
+// A price tick reaches the recorder up to 3 s after the second it is stamped with: the
+// live steps of that long are fetched again every time. When a price stream stalls, the
+// server carries its last value forward for up to 30 s, and the backfill after the
+// reconnect then rewrites about a minute: every tenth request reaches back that far.
+const PRICE_LAG_MS = 4000;
+const PRICE_REDO_MS = 90_000;
+const REDO_EVERY = 10;
+// A segment's data is final some time after its end: what a stream that stalled in the
+// last seconds owes arrives up to half a minute later. Nothing else changes after the
+// first 2 s, so the segment is left alone until one last request that reaches back.
+const QUIET_MS = 2000;
+const SETTLE_MS = 35_000;
+
+const isComplete = (h, d) => !h.live || h.now >= d.t1 + SETTLE_MS;
 
 async function load(seg) {
   const w = want(seg);
@@ -273,15 +288,21 @@ async function tail(seg) {
   if (!d || d.complete || seg.tailBusy || seg.pending) return;
   const w = want(seg);
   if (!w || w.key !== d.key) return;
+  const last = now() >= d.t1 + SETTLE_MS;
+  if (!last && d.header.now >= d.t1 + QUIET_MS) return;
   seg.tailBusy = true;
   try {
-    const since = d.t0 + Math.max(0, d.loaded - 1) * d.bucket;
+    const back = last || ++seg.tails % REDO_EVERY === 0 ? PRICE_REDO_MS : PRICE_LAG_MS;
+    const since = Math.max(d.t0, d.t0 + (d.loaded - 1) * d.bucket - back);
     const fr = await getFrames(tl.market.id, d.t0, d.t1, d.bucket, since);
     if (seg.data !== d) return;
+    const kinds = priceKinds(d);
     d.merge(fr);
     d.complete = isComplete(fr.h, d);
     seg.error = null;
     seg.cache.clear();
+    // The first prices of a segment can bring a chart row with them.
+    if (priceKinds(d) !== kinds) layout();
     gotData(fr.h);
   } catch (e) {
     seg.error = e.message;
@@ -293,6 +314,7 @@ async function tail(seg) {
 
 function gotData(h) {
   tl.offset = h.now - Date.now();
+  setRef(h, h.now);
   const { pre } = tl.segs;
   if (tl.market && !tl.market.first_ts && h.meta.first_ts && h.id === tl.market.id) {
     tl.market = h.meta;
@@ -470,22 +492,76 @@ function rowMax(row, seg) {
   });
 }
 
+// A segment has a TWAP when the stream was recorded or spot allows reconstructing it.
+const anyTwap = (d) => d.hasTwap || d.hasTwapEst;
+const priceKinds = (d) => (d.hasBtc ? 1 : 0) + (anyTwap(d) ? 2 : 0);
+
+/**
+ * Keep the market's reference prices - spot at both ends, the price to beat and the
+ * final price, as `o` carries them - unless newer ones are known. They come with every
+ * data response and, when the charts ask for no more, from the market itself.
+ */
+export function setRef(o, at) {
+  if (at < tl.ref.at) return;
+  tl.ref = { at, btc_open: o.btc_open, btc_close: o.btc_close, twap_open: o.twap_open, twap_open_src: o.twap_open_src, twap_close: o.twap_close, twap_close_src: o.twap_close_src };
+  invalidate();
+}
+
+/**
+ * The newest 60 s TWAP of the running period's chart, not older than 30 s:
+ * `[value, reconstructed]`. For when the recorder has no current tick of its own.
+ */
+export function liveTwap() {
+  const d = tl.segs.live.data;
+  if (!d) return null;
+  const t = now();
+  for (let k = d.loaded - 1; k >= 0 && t - (d.t0 + (k + 1) * d.bucket) <= 30_000; k--) {
+    if (d.twap[k] === d.twap[k]) return [d.twap[k], false];
+    if (d.twapEst[k] === d.twapEst[k]) return [d.twapEst[k], true];
+  }
+  return null;
+}
+
+/**
+ * The level a price row marks during the period: the price to beat (the TWAP at
+ * the start), or for spot, as long as that is unknown, the spot price at the start.
+ */
+function ruleLevel(kind) {
+  const h = tl.ref;
+  return h.twap_open ?? (kind === 'btc' ? h.btc_open : null) ?? null;
+}
+
+// Series values are 32-bit floats: measured against a level rounded the same way,
+// a value equal to the level stays equal (and equal counts as Up).
+const vsLevel = (v, level) => v - Math.fround(level);
+
+/**
+ * Price scale of a segment, shared by the spot and the TWAP row so that the two
+ * charts compare directly: it spans every series shown and the rule drawn.
+ */
 function btcScale(seg) {
-  return cached(seg, `btc:${seg.v0}:${seg.v1}`, () => {
+  const rule = seg.name === 'live' ? ruleLevel(settings.showBtc ? 'btc' : 'twap') : null;
+  return cached(seg, `btc:${seg.v0}:${seg.v1}:${rule}`, () => {
     const d = seg.data;
     const [k0, k1] = visibleBuckets(seg);
     let lo = Infinity, hi = -Infinity;
-    for (let k = k0; k < k1; k++) {
-      const v = d.btc[k];
-      if (v === v) {
-        lo = Math.min(lo, v);
-        hi = Math.max(hi, v);
+    const span = (a) => {
+      for (let k = k0; k < k1; k++) {
+        const v = a[k];
+        if (v === v) {
+          lo = Math.min(lo, v);
+          hi = Math.max(hi, v);
+        }
       }
+    };
+    if (settings.showBtc) span(d.btc);
+    if (settings.showTwap) {
+      span(d.twap);
+      span(d.twapEst);
     }
-    const open = d.header.btc_open;
-    if (open != null && seg.name === 'live') {
-      lo = Math.min(lo, open);
-      hi = Math.max(hi, open);
+    if (rule != null) {
+      lo = Math.min(lo, rule);
+      hi = Math.max(hi, rule);
     }
     if (!(hi >= lo)) return null;
     const pad = Math.max((hi - lo) * 0.12, hi * 0.00004);
@@ -502,10 +578,12 @@ function tokensShown() {
 function buildRows(avail) {
   const rows = [];
   const toks = tokensShown();
-  // The BTC row needs a recorded reference price; without one it would stay empty.
+  // The BTC rows need a recorded reference price; without one they would stay empty.
   const loaded = segList().filter((s) => s.data);
   const noBtc = loaded.length > 0 && !loaded.some((s) => s.data.hasBtc);
+  const noTwap = loaded.length > 0 && !loaded.some((s) => anyTwap(s.data));
   if (settings.showBtc && !noBtc) rows.push({ id: 'btc', kind: 'btc', h: 44 });
+  if (settings.showTwap && !noTwap) rows.push({ id: 'twap', kind: 'twap', h: 44 });
   for (const t of toks) {
     rows.push({ id: `book-${t}`, kind: 'book', token: t, h: 0 });
     rows.push({ id: `tot-${t}`, kind: 'totals', token: t, h: 38 });
@@ -588,7 +666,17 @@ function rowTitle(row) {
   const range = lo === 0 && hi === PRICE_SCALE ? 'all prices' : `prices ${cents(lo)}–${cents(hi)}`;
   const tk = TOKEN_NAME[row.token];
   switch (row.kind) {
-    case 'btc': return ['BTC / USD', 'Chainlink price · the rule marks the price at the start of the period'];
+    case 'btc': {
+      const twap = tl.rows.some((r) => r.kind === 'twap') ? 'TWAP below' : '60 s TWAP';
+      const rule = tl.ref.twap_open != null ? 'the price to beat' : 'the spot price at the start of the period';
+      return ['BTC / USD · spot', `Chainlink spot price, for context: the ${twap} decides · the rule marks ${rule}`];
+    }
+    case 'twap': {
+      // Short enough to fit a 1600 px window: the numbers are in the tile and the
+      // tooltip. A narrower one drops clauses from the end.
+      const dashed = segList().some((s) => s.data?.hasTwapEst) ? ' · dashed where rebuilt from spot' : '';
+      return ['BTC / USD · 60 s TWAP', `Chainlink 60-second average · decides Up or Down${dashed} · the rule marks the price to beat`];
+    }
     case 'book': return [`${tk} order book`, `${what} at each price`];
     case 'totals': return [`${tk} total`, `${what}, ${range} · buy above the line, sell below`];
     case 'trades': return [`${tk} trades`, `${settings.unit === 'orders' ? 'number of trades' : 'shares traded'} per step · takers buying above the line, selling below`];
@@ -631,7 +719,7 @@ function draw() {
     font(ctx, 11);
     ctx.fillStyle = C.muted;
     ctx.textAlign = 'left';
-    if (room > 90) ctx.fillText(fit(ctx, desc, room), GUT_L + nw + 8, row.y + 13);
+    if (room > 90) ctx.fillText(fitDesc(ctx, desc, room), GUT_L + nw + 8, row.y + 13);
 
     for (const seg of segList()) {
       if (seg.w < 24) continue;
@@ -641,7 +729,7 @@ function draw() {
       ctx.clip();
       if (seg.data && seg.data.loaded > 0) {
         if (row.kind === 'book') drawBook(ctx, row, seg);
-        else if (row.kind === 'btc') drawBtc(ctx, row, seg);
+        else if (row.kind === 'btc' || row.kind === 'twap') drawBtc(ctx, row, seg);
         else if (row.kind === 'level') drawLevel(ctx, row, seg);
         else drawMirror(ctx, row, seg);
         drawUnobserved(ctx, row, seg);
@@ -663,6 +751,13 @@ function fit(ctx, text, width) {
   let s = text;
   while (s.length > 4 && ctx.measureText(s + '…').width > width) s = s.slice(0, -1);
   return s + '…';
+}
+
+/** A row description cut to `width`: whole clauses go first, from the end, then letters. */
+function fitDesc(ctx, desc, width) {
+  const parts = desc.split(' · ');
+  while (parts.length > 1 && ctx.measureText(parts.join(' · ')).width > width) parts.pop();
+  return fit(ctx, parts.join(' · '), width);
 }
 
 function drawBook(ctx, row, seg) {
@@ -787,48 +882,69 @@ function drawLevel(ctx, row, seg) {
   stepArea(ctx, seg, d, s.sell, k0, k1, yOf, base, C.sell);
 }
 
+/**
+ * A price row: spot, or the 60 s TWAP. The TWAP is solid where the stream was
+ * recorded and dashed where it had to be reconstructed from spot.
+ */
 function drawBtc(ctx, row, seg) {
   const d = seg.data;
-  const sc = d.hasBtc ? btcScale(seg) : null;
+  const twap = row.kind === 'twap';
+  const sc = (twap ? anyTwap(d) : d.hasBtc) ? btcScale(seg) : null;
   if (!sc) return;
   const yOf = (v) => row.py + 3 + ((sc.hi - v) / (sc.hi - sc.lo)) * (row.h - 6);
-  const open = d.header.btc_open;
+  const rule = seg.name === 'live' ? ruleLevel(row.kind) : null;
+  const main = twap ? d.twap : d.btc, est = twap ? d.twapEst : null;
   const [k0, k1] = visibleBuckets(seg);
   const line = new Path2D();
+  const dash = new Path2D();
   const area = new Path2D();
-  const y0 = open != null ? clamp(yOf(open), row.py, row.py + row.h) : row.py + row.h;
-  let pen = false, lastX = 0, firstX = 0;
+  const y0 = rule != null ? clamp(yOf(rule), row.py, row.py + row.h) : row.py + row.h;
+  let pen = false, wasEst = false, lastX = 0, lastY = 0, firstX = 0;
   for (let k = k0; k < k1; k++) {
-    const v = d.btc[k];
+    let v = main[k];
+    const isEst = v !== v && est !== null;
+    if (isEst) v = est[k];
     if (v !== v) continue;
     const x = xOfT(seg, d.t0 + (k + 0.5) * d.bucket);
     const y = yOf(v);
-    if (pen) {
-      line.lineTo(x, y);
-      area.lineTo(x, y);
-    } else {
-      line.moveTo(x, y);
+    if (!pen) {
+      (isEst ? dash : line).moveTo(x, y);
       area.moveTo(x, y0);
-      area.lineTo(x, y);
       firstX = x;
+    } else if (isEst || wasEst) {
+      // The stretch between a recorded and a reconstructed value is dashed too.
+      if (!wasEst) dash.moveTo(lastX, lastY);
+      dash.lineTo(x, y);
+      if (!isEst) line.moveTo(x, y);
+    } else {
+      line.lineTo(x, y);
     }
+    area.lineTo(x, y);
     pen = true;
+    wasEst = isEst;
     lastX = x;
+    lastY = y;
   }
   if (!pen) return;
   area.lineTo(lastX, y0);
   area.lineTo(firstX, y0);
   area.closePath();
-  if (open != null && seg.name === 'live') {
+  if (rule != null) {
     ctx.fillStyle = withAlpha(C.text, 0.08);
     ctx.fill(area);
-    hline(ctx, seg.x0, seg.x0 + seg.w, yOf(open), C.axis);
+    hline(ctx, seg.x0, seg.x0 + seg.w, yOf(rule), C.axis);
   }
   ctx.strokeStyle = C.text;
   ctx.lineWidth = 1.5;
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
   ctx.stroke(line);
+  if (est) {
+    ctx.lineCap = 'butt';
+    ctx.setLineDash([4, 3]);
+    ctx.stroke(dash);
+    ctx.setLineDash([]);
+  }
 }
 
 /** Dim the stretches where nothing was recorded (before tracking began, feed gaps). */
@@ -878,8 +994,8 @@ function drawGutters(ctx, row) {
   const label = (seg, x, align) => {
     if (seg.w < 24 || !seg.data || seg.data.loaded === 0) return;
     ctx.textAlign = align;
-    if (row.kind === 'btc') {
-      const sc = seg.data.hasBtc ? btcScale(seg) : null;
+    if (row.kind === 'btc' || row.kind === 'twap') {
+      const sc = (row.kind === 'twap' ? anyTwap(seg.data) : seg.data.hasBtc) ? btcScale(seg) : null;
       if (!sc) return;
       ctx.textBaseline = 'top';
       ctx.fillText(compactUsd(sc.hi), x, row.py + 1);
@@ -1246,12 +1362,52 @@ function showTooltip(f) {
     if (!any) head(`${tk} at ${cents(p)} · no orders`);
     const other = row.token === 'up' ? 'DOWN' : 'UP';
     tip.append(el('div', { class: 'tt-note', text: `The same orders appear in the ${other} book at ${cents(PRICE_SCALE - p)}.` }));
-  } else if (row.kind === 'btc') {
-    const v = d.btc[k];
-    head('BTC / USD');
-    tip.append(line('ink', 'Price', v === v ? usd(v, 2) : 'no data'));
-    const open = d.header.btc_open;
-    if (v === v && open != null) tip.append(line(null, f.t < m.start_ms ? 'vs price at period start' : 'since period start', `${v >= open ? '+' : '−'}${usd(Math.abs(v - open), 2)}`));
+  } else if (row.kind === 'btc' || row.kind === 'twap') {
+    const h = tl.ref;
+    const spot = d.btc[k];
+    const isEst = d.twap[k] !== d.twap[k];
+    const tw = isEst ? d.twapEst[k] : d.twap[k];
+    const beat = h.twap_open ?? null;
+    const signed = (x) => `${x >= 0 ? '+' : '−'}${usd(Math.abs(x), 2)}`;
+    const est = (src) => (src === 'estimate' ? ', estimated' : '');
+    if (row.kind === 'btc') {
+      head('BTC / USD · spot');
+      tip.append(line('ink', 'Spot', spot === spot ? usd(spot, 2) : 'no data'));
+      if (tw === tw) tip.append(line(null, isEst ? '60 s TWAP, reconstructed' : '60 s TWAP', usd(tw, 2)));
+      const open = h.btc_open;
+      if (spot === spot && beat != null) tip.append(line(null, `Spot vs price to beat${est(h.twap_open_src)}`, signed(vsLevel(spot, beat))));
+      else if (spot === spot && open != null) tip.append(line(null, f.t < m.start_ms ? 'vs price at period start' : 'since period start', signed(spot - open)));
+    } else {
+      head('BTC / USD · 60 s TWAP');
+      if (tw !== tw) tip.append(line('ink', 'TWAP', 'no data'));
+      else tip.append(line(isEst ? 'ink dash' : 'ink', isEst ? 'TWAP, reconstructed' : 'TWAP, recorded', usd(tw, 2)));
+      if (spot === spot) tip.append(line(null, 'Spot', usd(spot, 2)));
+      if (beat != null) {
+        tip.append(line(null, `Price to beat${est(h.twap_open_src)}`, usd(beat, 2)));
+        const close = f.t >= m.end_ms ? h.twap_close ?? null : null;
+        if (close != null) {
+          // The period is over: what counts is the final price, not this moment's.
+          tip.append(line(null, `Final price${est(h.twap_close_src)}`, usd(close, 2)));
+          // The side these two values give is only as good as they are: where it is not
+          // the side the market settled on, the settlement is what counts.
+          const side = close >= beat ? 'Up' : 'Down';
+          const won = m.winner === 'Up' || m.winner === 'Down' ? m.winner : null;
+          const exact = h.twap_open_src === 'stream' && h.twap_close_src === 'stream';
+          if (won && won !== side) {
+            tip.append(line(null, 'Final vs price to beat', `${exact ? '' : '≈ '}${signed(close - beat)} · settled ${won}`));
+            if (!exact) tip.append(el('div', { class: 'tt-note', text: `Too close for reconstructed prices to tell the side: with Polymarket's own values the market settled ${won}.` }));
+          } else {
+            tip.append(line(null, 'Final vs price to beat', `${signed(close - beat)} · ${side}${exact || won ? '' : ' by this estimate'}`));
+          }
+        } else if (tw === tw) {
+          const diff = vsLevel(tw, beat);
+          tip.append(line(null, 'vs price to beat', signed(diff)));
+          // A side only while the period runs: before it, nothing is being decided.
+          if (f.t >= m.start_ms && f.t < m.end_ms) tip.append(line(null, 'Side', `${diff >= 0 ? 'Up' : 'Down'} as it stands`));
+        }
+      }
+      if (isEst && tw === tw) tip.append(el('div', { class: 'tt-note', text: 'The TWAP stream was not recorded at this time: this value is rebuilt from the recorded spot prices, typically within a few cents, a dollar or more when the price moves fast.' }));
+    }
   } else {
     const s = seriesFor(row, f.seg);
     const fmt = (v) => (unit === 'orders' ? num(v) : compact(v) + ' sh');

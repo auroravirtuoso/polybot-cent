@@ -313,6 +313,7 @@ canvas:focus-visible { outline: 1px solid var(--border-strong); }
 .key.buy { background: var(--buy); }
 .key.sell { background: var(--sell); }
 .key.ink { background: var(--text); }
+.key.dash { background: linear-gradient(90deg, var(--text) 0 4px, transparent 4px 6px, var(--text) 6px); border-radius: 0; }
 
 /* ---- inspector ---- */
 .card { padding: 10px 12px 12px; border-bottom: 1px solid var(--border); }

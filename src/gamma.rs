@@ -45,6 +45,9 @@ pub struct GammaMarket {
     pub closed_time: Option<String>,
     #[serde(default)]
     pub order_price_min_tick_size: Option<f64>,
+    /// URL of the price series the market resolves on.
+    #[serde(default)]
+    pub resolution_source: Option<String>,
 }
 
 impl GammaMarket {
@@ -68,8 +71,13 @@ impl GammaMarket {
             end_ms: id * 1000 + PERIOD_MS,
             created_ms: self.created_at.as_deref().and_then(parse_iso),
             accepting_ms: self.accepting_orders_timestamp.as_deref().and_then(parse_iso),
+            resolution_source: self.source().map(str::to_string),
             ..Default::default()
         })
+    }
+
+    pub fn source(&self) -> Option<&str> {
+        self.resolution_source.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
 
     pub fn tick_bp(&self) -> Option<u16> {
@@ -147,7 +155,7 @@ mod tests {
     use super::*;
 
     // Trimmed from a real response.
-    const OPEN: &str = r#"{"id":"7095710","question":"Bitcoin Up or Down - November 17, 10:00AM-10:05AM ET","conditionId":"0x71b3","slug":"btc-updown-5m-1794927600","endDate":"2026-11-17T15:05:00Z","outcomes":"[\"Up\", \"Down\"]","outcomePrices":"[\"0.435\", \"0.565\"]","active":true,"closed":false,"createdAt":"2026-11-16T15:07:34.676477Z","orderPriceMinTickSize":0.01,"clobTokenIds":"[\"1847\", \"8127\"]","acceptingOrders":true,"acceptingOrdersTimestamp":"2026-11-16T15:07:49Z","eventStartTime":"2026-11-17T15:00:00Z","feeSchedule":{"rate":0.07}}"#;
+    const OPEN: &str = r#"{"id":"7095710","question":"Bitcoin Up or Down - November 17, 10:00AM-10:05AM ET","conditionId":"0x71b3","slug":"btc-updown-5m-1794927600","resolutionSource":"https://data.chain.link/streams/btc-usd-twap-60s-streams","endDate":"2026-11-17T15:05:00Z","outcomes":"[\"Up\", \"Down\"]","outcomePrices":"[\"0.435\", \"0.565\"]","active":true,"closed":false,"createdAt":"2026-11-16T15:07:34.676477Z","orderPriceMinTickSize":0.01,"clobTokenIds":"[\"1847\", \"8127\"]","acceptingOrders":true,"acceptingOrdersTimestamp":"2026-11-16T15:07:49Z","eventStartTime":"2026-11-17T15:00:00Z","feeSchedule":{"rate":0.07}}"#;
     const CLOSED: &str = r#"{"conditionId":"0x168d","slug":"btc-updown-5m-1794925800","outcomes":"[\"Up\", \"Down\"]","outcomePrices":"[\"1\", \"0\"]","closed":true,"closedTime":"2026-11-17 14:36:19+00","orderPriceMinTickSize":0.001,"clobTokenIds":"[\"7426\", \"5463\"]","umaResolutionStatus":"resolved"}"#;
 
     #[test]
@@ -163,6 +171,11 @@ mod tests {
         assert_eq!(g.tick_bp(), Some(100));
         assert_eq!(g.winner(), None);
         assert!(m.question.contains("10:00AM-10:05AM"));
+        assert_eq!(m.resolution_source.as_deref(), Some("https://data.chain.link/streams/btc-usd-twap-60s-streams"));
+        // Absent or blank: unknown.
+        let blank: GammaMarket = serde_json::from_str(&OPEN.replace("https://data.chain.link/streams/btc-usd-twap-60s-streams", " ")).unwrap();
+        assert_eq!(blank.to_meta().unwrap().resolution_source, None);
+        assert_eq!(serde_json::from_str::<GammaMarket>(CLOSED).unwrap().source(), None);
     }
 
     #[test]

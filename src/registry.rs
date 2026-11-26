@@ -64,6 +64,8 @@ pub struct MarketMeta {
     pub created_ms: Option<i64>,
     /// When the order book started accepting orders.
     pub accepting_ms: Option<i64>,
+    /// The price series the market resolves on, as Gamma names it (a URL).
+    pub resolution_source: Option<String>,
     /// First and last recorded event.
     pub first_ts: Option<i64>,
     pub last_ts: Option<i64>,
@@ -83,6 +85,7 @@ pub struct Details {
     pub question: String,
     pub created_ms: Option<i64>,
     pub accepting_ms: Option<i64>,
+    pub resolution_source: Option<String>,
     /// The meta file needs (re)writing.
     pub meta_dirty: bool,
     /// Bytes appended to the event file so far.
@@ -122,6 +125,7 @@ impl Market {
             end_ms: self.end_ms,
             created_ms: d.created_ms,
             accepting_ms: d.accepting_ms,
+            resolution_source: d.resolution_source,
             first_ts: log.first_ts(),
             last_ts: log.last_ts(),
             resolved_ms: resolved.map(|r| r.0),
@@ -202,6 +206,7 @@ impl Registry {
                 question: meta.question.clone(),
                 created_ms: meta.created_ms,
                 accepting_ms: meta.accepting_ms,
+                resolution_source: meta.resolution_source.clone(),
                 meta_dirty: true,
                 bytes: meta.bytes,
             }),

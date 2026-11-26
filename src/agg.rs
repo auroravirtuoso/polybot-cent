@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use serde_json::json;
 
 use crate::book::{ASK, BID, Class, EstStats, ReplayState};
+use crate::btc::Prices;
 use crate::event::{K_LEVEL, K_TRADE};
 use crate::fixed::{PRICE_SCALE, price_f, size_f};
 use crate::mlog::LogView;
@@ -307,8 +308,10 @@ impl Frames {
     ///
     /// The header describes the layout; `extra` fields are merged into it. Data order:
     /// summary series, tracks (size, cnt, then the six flow series if present), trades
-    /// (dt i32, price i32, flags i32, size f32), then the optional BTC price series.
-    pub fn encode(&self, extra: serde_json::Value, btc: Option<&[f32]>) -> Vec<u8> {
+    /// (dt i32, price i32, flags i32, size f32), then the price series that exist: BTC
+    /// spot, the recorded TWAP, the reconstructed TWAP.
+    pub fn encode(&self, extra: serde_json::Value, prices: &Prices) -> Vec<u8> {
+        let series = [&prices.btc, &prices.twap, &prices.twap_est];
         let mut header = json!({
             "v": 1,
             "t0": self.t0,
@@ -324,7 +327,9 @@ impl Frames {
             "tick0": self.tick0,
             "near_bp": NEAR_BP,
             "est": {"exact": self.est.exact, "base": self.est.base, "fifo": self.est.fifo},
-            "btc": btc.is_some(),
+            "btc": prices.btc.is_some(),
+            "twap": prices.twap.is_some(),
+            "twap_est": prices.twap_est.is_some(),
         });
         if let (Some(h), serde_json::Value::Object(e)) = (header.as_object_mut(), extra) {
             h.extend(e);
@@ -335,7 +340,7 @@ impl Frames {
         }
         let floats = self.n * (SUM_FIELDS.len() + self.tracks.iter().map(|t| if t.flow.is_some() { 8 } else { 2 }).sum::<usize>())
             + self.trades.len() * 4
-            + btc.map_or(0, |b| b.len());
+            + series.iter().map(|s| s.as_ref().map_or(0, |s| s.len())).sum::<usize>();
         let mut out = Vec::with_capacity(4 + head.len() + floats * 4);
         out.extend_from_slice(&(head.len() as u32).to_le_bytes());
         out.extend_from_slice(&head);
@@ -368,10 +373,8 @@ impl Frames {
         for t in &self.trades {
             out.extend_from_slice(&t.size.to_le_bytes());
         }
-        if let Some(b) = btc {
-            for v in b {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+        for v in series.into_iter().flatten().flatten() {
+            out.extend_from_slice(&v.to_le_bytes());
         }
         out
     }
@@ -551,7 +554,10 @@ mod tests {
         let log = scripted();
         let f = aggregate(&log.view(), &Request { t0: T0, bucket: 1_000, n: 5, limit_ts: i64::MAX });
         let btc: Vec<f32> = (0..5).map(|i| 64_000.0 + i as f32).collect();
-        let bytes = f.encode(json!({"id": 1_794_927_600i64, "now": T0 + 5_000}), Some(&btc));
+        let twap = vec![f32::NAN, f32::NAN, 63_990.5, 63_991.5, 63_992.5];
+        let twap_est = vec![63_988.25, 63_989.25, f32::NAN, f32::NAN, f32::NAN];
+        let mut prices = Prices { btc: Some(btc), twap: Some(twap), twap_est: Some(twap_est) };
+        let bytes = f.encode(json!({"id": 1_794_927_600i64, "now": T0 + 5_000}), &prices);
 
         let hl = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
         assert_eq!((4 + hl) % 4, 0);
@@ -561,7 +567,7 @@ mod tests {
         assert_eq!(h["tracks"][1], json!([0, 4900, 1]));
         assert_eq!(h["tracks"][0], json!([0, 4000, 0]));
         assert_eq!(h["ntrades"], 2);
-        assert_eq!(h["btc"], true);
+        assert_eq!([&h["btc"], &h["twap"], &h["twap_est"]], [true, true, true]);
 
         let data = &bytes[4 + hl..];
         assert_eq!(data.len() % 4, 0);
@@ -583,6 +589,24 @@ mod tests {
         assert_eq!(f32_at(trades_at + 6), 6.0);
         let btc_at = trades_at + 8;
         assert_eq!(f32_at(btc_at + 4), 64_004.0);
-        assert_eq!(data.len(), (btc_at + 5) * 4);
+        // The TWAP follows the spot price, then its reconstruction; they share no bucket.
+        let (twap_at, est_at) = (btc_at + 5, btc_at + 10);
+        assert!(f32_at(twap_at).is_nan() && f32_at(twap_at + 1).is_nan());
+        assert_eq!((f32_at(twap_at + 2), f32_at(twap_at + 4)), (63_990.5, 63_992.5));
+        assert_eq!((f32_at(est_at), f32_at(est_at + 1)), (63_988.25, 63_989.25));
+        assert!(f32_at(est_at + 2).is_nan() && f32_at(est_at + 4).is_nan());
+        assert_eq!(data.len(), (est_at + 5) * 4);
+
+        // A series that does not exist takes no space; the ones after it move up.
+        prices.twap = None;
+        let bytes = f.encode(json!({}), &prices);
+        let hl = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let h: serde_json::Value = serde_json::from_slice(&bytes[4..4 + hl]).unwrap();
+        assert_eq!([&h["btc"], &h["twap"], &h["twap_est"]], [true, false, true]);
+        let data = &bytes[4 + hl..];
+        assert_eq!(data.len(), (twap_at + 5) * 4);
+        assert_eq!(f32::from_le_bytes(data[twap_at * 4..twap_at * 4 + 4].try_into().unwrap()), 63_988.25);
+        let none = f.encode(json!({}), &Prices::default());
+        assert_eq!(none.len() - 4 - u32::from_le_bytes(none[..4].try_into().unwrap()) as usize, btc_at * 4);
     }
 }

@@ -30,7 +30,8 @@ export function metricIndex(metric, unit) {
  * Wire format: [u32 LE header length][JSON header][little-endian 4-byte values].
  * Values, in order: summary series, per-track series (size, cnt, then six flow
  * series when the header says so), trades (dt i32, price i32, flags i32, size f32),
- * BTC price series.
+ * then the price series the header announces: BTC spot, the recorded 60 s TWAP, and
+ * the TWAP reconstructed from spot for the steps that have no recorded value.
  */
 export async function getFrames(id, t0, t1, bucket, since, signal) {
   let url = `api/markets/${id}/frames?t0=${t0}&t1=${t1}&bucket=${bucket}`;
@@ -65,7 +66,9 @@ export async function getFrames(id, t0, t1, bucket, since, signal) {
   }
   p += 4 * m;
   const btc = h.btc ? take() : null;
-  return { h, sum, tracks, trades, btc };
+  const twap = h.twap ? take() : null;
+  const twapEst = h.twap_est ? take() : null;
+  return { h, sum, tracks, trades, btc, twap, twapEst };
 }
 
 const trackKey = (side, price) => side * 65536 + price;
@@ -88,6 +91,10 @@ export class SegData {
     this.trades = [];
     this.btc = new Float32Array(n).fill(NaN);
     this.hasBtc = false;
+    this.twap = new Float32Array(n).fill(NaN);
+    this.twapEst = new Float32Array(n).fill(NaN);
+    this.hasTwap = false;
+    this.hasTwapEst = false;
     this.gaps = [];
     this.ticks = [];
     this.loaded = 0;
@@ -139,6 +146,20 @@ export class SegData {
     if (fr.btc) {
       this.btc.set(fr.btc.subarray(0, len), off);
       this.hasBtc = true;
+    }
+    // A step holds a recorded TWAP or a reconstructed one, never both: a series the
+    // response leaves out has no value anywhere in its range.
+    if (fr.twap) {
+      this.twap.set(fr.twap.subarray(0, len), off);
+      this.hasTwap = true;
+    } else {
+      this.twap.fill(NaN, off, off + len);
+    }
+    if (fr.twapEst) {
+      this.twapEst.set(fr.twapEst.subarray(0, len), off);
+      this.hasTwapEst = true;
+    } else {
+      this.twapEst.fill(NaN, off, off + len);
     }
     const from = h.t0;
     this.trades = this.trades.filter((t) => t.ts < from).concat(fr.trades);
