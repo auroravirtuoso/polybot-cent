@@ -1,0 +1,13 @@
+# polylab dashboard (read by dashboard.sh, which runs streamlit from research/).
+# Only the accent colour is set, per mode, so viewers keep the light/dark/system choice.
+[browser]
+gatherUsageStats = false
+
+[server]
+headless = true
+
+[theme.light]
+primaryColor = "#3d5a80"
+
+[theme.dark]
+primaryColor = "#8fb3de"
